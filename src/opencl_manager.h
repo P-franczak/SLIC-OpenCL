@@ -5,6 +5,9 @@
 #include <string>
 #include <vector>
 
+// Snapshot of a discovered GPU plus the properties needed for diagnostics and
+// allocation/work-size checks. Enumeration requests GPU type only, so CPU
+// OpenCL platforms are never used as GPU fallbacks.
 struct OpenCLDeviceInfo
 {
     cl_platform_id platform = nullptr;
@@ -18,7 +21,12 @@ struct OpenCLDeviceInfo
     std::vector<size_t> max_work_item_sizes;
 };
 
+// Returns devices in platform/device enumeration order; gpu:N uses this order.
 std::vector<OpenCLDeviceInfo> discoverOpenCLGPUs();
+// Prints discovered GPU and platform names, versions, memory, and work limits.
 void printOpenCLGPUs();
+// Selects the first GPU for "gpu" or the requested zero-based gpu:N index.
+// Missing explicit indices throw; selection never silently changes devices.
 OpenCLDeviceInfo selectOpenCLGPU(const std::string &selector);
+// Loads runtime OpenCL C source from the supplied project-relative path.
 std::string readOpenCLKernel(const std::string &path);

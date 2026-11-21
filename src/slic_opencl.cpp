@@ -9,16 +9,13 @@
 #include <stdexcept>
 #include <vector>
 
-#define CL_CHECK(x)
-do
-{
-  cl_int _e = (x);
-  if (_e != CL_SUCCESS)
-    throw std::runtime_error(std::string(#x) + " failed with OpenCL error " + std::to_string(_e));
-} while (0) namespace
+#define CL_CHECK(x) do { cl_int _e=(x); if (_e != CL_SUCCESS) throw std::runtime_error(std::string(#x) + " failed with OpenCL error " + std::to_string(_e)); } while (0)
+namespace
 {
   struct CLObjects
   {
+    // Owns all OpenCL handles; buffers and kernels are released before their
+    // parent program, queue, and context when the GPU routine exits or throws.
     cl_context c = nullptr;
     cl_command_queue q = nullptr;
     cl_program p = nullptr;
@@ -40,11 +37,27 @@ do
         clReleaseContext(c);
     }
   };
+  // Own all profiling events so they are released on success and exception paths.
+  struct EventOwner
+  {
+    enum class Kernel { Clear, Assign, Accumulate, Update };
+    struct Entry { cl_event event; Kernel kernel; };
+    std::vector<Entry> events;
+    void add(cl_event event, Kernel kernel) { events.push_back({event, kernel}); }
+    void releaseAll()
+    {
+      for (const Entry &entry : events) if (entry.event) clReleaseEvent(entry.event);
+      events.clear();
+    }
+    ~EventOwner() { releaseAll(); }
+  };
   using Clock = std::chrono::steady_clock;
   double ms(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
 }
 SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested, float compactness, int iterations, const std::string &selector)
 {
+  // CPU-side preparation deliberately mirrors runSLICCPU: OpenCV supplies the
+  // exact same normalized float CIELAB samples and regular center grid.
   if (image.empty() || requested <= 0 || compactness <= 0 || iterations <= 0)
     throw std::runtime_error("SLIC GPU: invalid image or parameters.");
   auto pipeline_start = Clock::now();
@@ -59,6 +72,8 @@ SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested, float compactne
   const int nx = std::max(1, int(std::round(w / initial))), ny = std::max(1, int(std::round(h / initial)));
   const float sx = float(w) / nx, sy = float(h) / ny, step = std::sqrt(sx * sy);
   const int nc = nx * ny;
+  // Each center is five consecutive floats [L,a,b,x,y]; nc is the actual grid
+  // population after rounding width/step and height/step, not the request.
   std::vector<float> c0(size_t(nc) * 5);
   int ci = 0;
   for (int cy = 0; cy < ny; ++cy)
@@ -77,15 +92,24 @@ SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested, float compactne
   std::cout << "OpenCL platform: " << dev.platform_name << " (" << dev.platform_vendor << ")\nGPU device: " << dev.device_name << " (" << dev.device_vendor << ")\nOpenCL: " << dev.device_version << " | OpenCL C: " << dev.opencl_c_version << "\n";
   CLObjects o;
   cl_int e = 0;
+  // One selected GPU owns the context. The profiling queue is in-order, which
+  // preserves kernel dependencies without host synchronization per launch.
+  // Restrict the context to the selected GPU; no platform-wide context can
+  // accidentally make a CPU device eligible for execution.
   o.c = clCreateContext(nullptr, 1, &dev.device, nullptr, nullptr, &e);
   CL_CHECK(e);
+  // Profiling enables event timestamps. The in-order queue preserves
+  // dependencies without a host wait between individual kernels.
   o.q = clCreateCommandQueue(o.c, dev.device, CL_QUEUE_PROFILING_ENABLE, &e);
   CL_CHECK(e);
+  // Compile the standard kernel source at runtime for the selected device.
   const auto source = readOpenCLKernel("kernels/slic_kernels.cl");
   const char *sp = source.c_str();
   size_t sl = source.size();
   o.p = clCreateProgramWithSource(o.c, 1, &sp, &sl, &e);
   CL_CHECK(e);
+  // Request the portable OpenCL C 1.2 baseline and include the driver build
+  // log in an exception if compilation fails.
   e = clBuildProgram(o.p, 1, &dev.device, "-cl-std=CL1.2", nullptr, nullptr);
   if (e != CL_SUCCESS)
   {
@@ -109,11 +133,16 @@ SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested, float compactne
       throw std::runtime_error("Selected GPU reports a zero kernel work-group limit.");
   }
   const size_t lab_bytes = np * 3 * sizeof(float), center_bytes = size_t(nc) * 5 * sizeof(float), label_bytes = np * sizeof(int), sum_bytes = size_t(nc) * 5 * sizeof(float), count_bytes = size_t(nc) * sizeof(int);
+  // Lab: 3 floats/pixel; labels: one int/pixel; centers and sums: 5 floats
+  // per center; counts: one int/center. Validate per-allocation and aggregate
+  // sizes before creating device memory.
   for (size_t z : {lab_bytes, center_bytes, label_bytes, sum_bytes, count_bytes})
     if (z > dev.max_allocation)
       throw std::runtime_error("Required OpenCL buffer exceeds selected device maximum allocation.");
   if (lab_bytes + 2 * center_bytes + label_bytes + sum_bytes + count_bytes > dev.global_memory)
     throw std::runtime_error("SLIC buffers exceed selected GPU global memory capacity.");
+  // Lab is kernel-read-only; centers ping-pong, while labels/sums/counts are
+  // written by kernels. Host transfers use explicit enqueue operations below.
   o.lab = clCreateBuffer(o.c, CL_MEM_READ_ONLY, lab_bytes, nullptr, &e);
   CL_CHECK(e);
   for (auto &b : o.centers)
@@ -129,6 +158,8 @@ SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested, float compactne
   CL_CHECK(e);
   auto t0 = Clock::now();
   pipeline_start = t0;
+  // Queue both nonblocking writes before waiting once. Their source arrays stay
+  // alive through clFinish, as required for CL_FALSE host transfers.
   CL_CHECK(clEnqueueWriteBuffer(o.q, o.lab, CL_FALSE, 0, lab_bytes, lab.ptr<float>(), 0, nullptr, nullptr));
   CL_CHECK(clEnqueueWriteBuffer(o.q, o.centers[0], CL_FALSE, 0, center_bytes, c0.data(), 0, nullptr, nullptr));
   CL_CHECK(clFinish(o.q));
@@ -136,16 +167,20 @@ SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested, float compactne
   const float weight = (compactness / step) * (compactness / step);
   size_t global_pixels = np, global_centers = nc;
   cl_mem current = o.centers[0], next = o.centers[1];
-  std::vector<cl_event> events;
-  events.reserve(size_t(iterations) * 4);
+  EventOwner event_owner;
+  event_owner.events.reserve(size_t(iterations) * 4);
   for (int it = 0; it < iterations; ++it)
   {
+    // All four launches are enqueued without clFinish between them. In-order
+    // queue semantics guarantee clear -> assign -> accumulate -> update.
+    // Set each kernel's buffer/scalar arguments, then launch over pixels or
+    // centers according to its work-item mapping.
     cl_event ev = nullptr;
     CL_CHECK(clSetKernelArg(o.clear, 0, sizeof(cl_mem), &o.sums));
     CL_CHECK(clSetKernelArg(o.clear, 1, sizeof(cl_mem), &o.counts));
     CL_CHECK(clSetKernelArg(o.clear, 2, sizeof(int), &nc));
     CL_CHECK(clEnqueueNDRangeKernel(o.q, o.clear, 1, nullptr, &global_centers, nullptr, 0, nullptr, &ev));
-    events.push_back(ev);
+    event_owner.add(ev, EventOwner::Kernel::Clear);
     int arg = 0;
     CL_CHECK(clSetKernelArg(o.assign, arg++, sizeof(cl_mem), &o.lab));
     CL_CHECK(clSetKernelArg(o.assign, arg++, sizeof(cl_mem), &current));
@@ -158,7 +193,7 @@ SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested, float compactne
     CL_CHECK(clSetKernelArg(o.assign, arg++, sizeof(float), &sy));
     ev = nullptr;
     CL_CHECK(clEnqueueNDRangeKernel(o.q, o.assign, 1, nullptr, &global_pixels, nullptr, 0, nullptr, &ev));
-    events.push_back(ev);
+    event_owner.add(ev, EventOwner::Kernel::Assign);
     arg = 0;
     CL_CHECK(clSetKernelArg(o.accum, arg++, sizeof(cl_mem), &o.lab));
     CL_CHECK(clSetKernelArg(o.accum, arg++, sizeof(cl_mem), &o.labels));
@@ -172,7 +207,7 @@ SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested, float compactne
     CL_CHECK(clSetKernelArg(o.accum, arg++, sizeof(float), &sy));
     ev = nullptr;
     CL_CHECK(clEnqueueNDRangeKernel(o.q, o.accum, 1, nullptr, &global_centers, nullptr, 0, nullptr, &ev));
-    events.push_back(ev);
+    event_owner.add(ev, EventOwner::Kernel::Accumulate);
     arg = 0;
     CL_CHECK(clSetKernelArg(o.update, arg++, sizeof(cl_mem), &o.sums));
     CL_CHECK(clSetKernelArg(o.update, arg++, sizeof(cl_mem), &o.counts));
@@ -181,33 +216,46 @@ SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested, float compactne
     CL_CHECK(clSetKernelArg(o.update, arg++, sizeof(int), &nc));
     ev = nullptr;
     CL_CHECK(clEnqueueNDRangeKernel(o.q, o.update, 1, nullptr, &global_centers, nullptr, 0, nullptr, &ev));
-    events.push_back(ev);
+    event_owner.add(ev, EventOwner::Kernel::Update);
     std::swap(current, next);
   }
   CL_CHECK(clFinish(o.q));
-  cl_ulong kernel_ns = 0;
-  for (auto ev : events)
+  // Read event timestamps only after completion. Events were retained for each
+  // kernel launch and are released together by EventOwner on every exit path.
+  cl_ulong kernel_ns[4] = {0, 0, 0, 0};
+  for (const EventOwner::Entry &entry : event_owner.events)
   {
+    // Each event carries the kernel identity recorded at enqueue time; no
+    // assumption about vector position is needed to associate its duration.
     cl_ulong a = 0, b = 0;
-    CL_CHECK(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_START, sizeof(a), &a, nullptr));
-    CL_CHECK(clGetEventProfilingInfo(ev, CL_PROFILING_COMMAND_END, sizeof(b), &b, nullptr));
-    kernel_ns += b - a;
-    clReleaseEvent(ev);
+    CL_CHECK(clGetEventProfilingInfo(entry.event, CL_PROFILING_COMMAND_START, sizeof(a), &a, nullptr));
+    CL_CHECK(clGetEventProfilingInfo(entry.event, CL_PROFILING_COMMAND_END, sizeof(b), &b, nullptr));
+    kernel_ns[static_cast<size_t>(entry.kernel)] += b - a;
   }
+  event_owner.releaseAll();
   auto kstop = Clock::now();
   SLICGPUResult r;
   r.width = w;
   r.height = h;
   r.labels.resize(np);
+  // Only final labels are needed on the host; a blocking read completes the
+  // device-to-host copy before CPU connectivity enforcement begins.
   CL_CHECK(clEnqueueReadBuffer(o.q, o.labels, CL_TRUE, 0, label_bytes, r.labels.data(), 0, nullptr, nullptr));
   auto t2 = Clock::now();
   r.upload_time_ms = ms(t0, t1);
   r.download_time_ms = ms(kstop, t2);
-  r.kernel_time_ms = double(kernel_ns) * 1.0e-6;
+  r.clear_time_ms = double(kernel_ns[0]) * 1.0e-6;
+  r.assign_time_ms = double(kernel_ns[1]) * 1.0e-6;
+  r.accumulate_time_ms = double(kernel_ns[2]) * 1.0e-6;
+  r.update_time_ms = double(kernel_ns[3]) * 1.0e-6;
+  r.kernel_time_ms = r.clear_time_ms + r.assign_time_ms + r.accumulate_time_ms + r.update_time_ms;
+  r.iterations = iterations;
   for (int v : r.labels)
     if (v < 0 || v >= nc)
       throw std::runtime_error("OpenCL SLIC produced an invalid pixel label.");
   auto cs = Clock::now();
+  // Only the final labels cross back. Connectivity remains the established CPU
+  // implementation, and its time is kept separate from device kernel time.
   int reassigned = 0;
   r.num_superpixels = enforceSLICConnectivity(r.labels, w, h, &reassigned);
   auto ce = Clock::now();

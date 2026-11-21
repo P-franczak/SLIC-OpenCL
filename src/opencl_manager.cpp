@@ -8,6 +8,7 @@
 
 namespace
 {
+    // OpenCL info calls first return a byte count, then fill the string buffer.
     std::string platformString(cl_platform_id p, cl_platform_info key)
     {
         size_t n = 0;
@@ -33,6 +34,8 @@ namespace
 }
 std::vector<OpenCLDeviceInfo> discoverOpenCLGPUs()
 {
+    // Enumerate every platform without vendor-name assumptions. A CPU-only
+    // platform returns CL_DEVICE_NOT_FOUND for this GPU-only device query.
     cl_uint np = 0;
     cl_int e = clGetPlatformIDs(0, nullptr, &np);
     if (e != CL_SUCCESS || np == 0)
@@ -92,6 +95,7 @@ void printOpenCLGPUs()
 }
 OpenCLDeviceInfo selectOpenCLGPU(const std::string &selector)
 {
+    // Re-discover device handles per request; there is no hidden fallback.
     const auto ds = discoverOpenCLGPUs();
     if (ds.empty())
         throw std::runtime_error("No OpenCL GPU devices are available.");
