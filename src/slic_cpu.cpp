@@ -1,7 +1,6 @@
 
 #include "slic_cpu.h"
 
-// #include <iostream>
 #include <algorithm>
 #include <cmath>
 #include <chrono>
@@ -39,10 +38,12 @@ int enforceSLICConnectivity(
     int height,
     int* reassigned_pixels_out)
 {
+    // Identify all 4-connected same-label components without first modifying
+    // labels. Store their pixels in a packed array for efficient rewrites.
     const int pixel_count = width * height;
 
     // --------------------------------------------
-    // 1. Wykrywanie komponentów
+    // 1. Detect connected components.
     // --------------------------------------------
 
     std::vector<int> component_id(pixel_count, -1);
@@ -84,7 +85,7 @@ int enforceSLICConnectivity(
 
         component_id[i] = cid;
 
-        // BFS po pikselach o tej samej etykiecie.
+        // Breadth-first search over pixels carrying the same original label.
         for (size_t head = 0; head < queue.size(); head++)
         {
             const int pixel = queue[head];
@@ -126,7 +127,9 @@ int enforceSLICConnectivity(
         auto it = largest_component.find(original_label);
 
         if (it == largest_component.end() ||
-            component_size > component_sizes[it->second])
+            component_size > component_sizes[it->second] ||
+            (component_size == component_sizes[it->second] &&
+             cid < it->second))
         {
             largest_component[original_label] = cid;
         }
@@ -136,10 +139,10 @@ int enforceSLICConnectivity(
         static_cast<int>(component_sizes.size());
 
     // --------------------------------------------
-    // 2. Budowanie grafu sąsiedztwa komponentów
+    // 2. Build a weighted component graph by counting shared pixel edges.
     // --------------------------------------------
 
-    // Klucz identyfikuje nieuporządkowaną parę komponentów.
+    // The key identifies an unordered pair of component IDs.
     std::unordered_map<uint64_t, int> boundary_counts;
 
     for (int y = 0; y < height; y++)
@@ -149,8 +152,8 @@ int enforceSLICConnectivity(
             const int pixel = y * width + x;
             const int current = component_id[pixel];
 
-            // Sprawdzamy tylko prawą i dolną krawędź,
-            // aby nie liczyć każdej granicy dwukrotnie.
+            // Inspect only right and lower edges so each shared boundary is
+            // counted once.
 
             const int neighbors[2] = {
                 (x + 1 < width) ? pixel + 1 : -1,
@@ -204,8 +207,7 @@ int enforceSLICConnectivity(
         adjacency[b].push_back({ a, boundary });
     }
 
-    // Najpierw preferujemy sąsiadów z największą
-    // wspólną granicą.
+    // Prefer neighbors that share the longest boundary, then larger regions.
     for (auto& neighbors : adjacency)
     {
         std::sort(
@@ -216,14 +218,15 @@ int enforceSLICConnectivity(
                 if (a.second != b.second)
                     return a.second > b.second;
 
-                return component_sizes[a.first] >
-                       component_sizes[b.first];
+                if (component_sizes[a.first] != component_sizes[b.first])
+                    return component_sizes[a.first] > component_sizes[b.first];
+                return a.first < b.first;
             }
         );
     }
 
     // --------------------------------------------
-    // 3. Inicjalizacja korzeni
+    // 3. Root a multi-source traversal at each label's largest component.
     // --------------------------------------------
 
     std::vector<int> assigned_label(
@@ -232,19 +235,26 @@ int enforceSLICConnectivity(
 
     std::queue<int> component_queue;
 
-    // Największy komponent każdej etykiety
-    // zachowuje swoją pierwotną etykietę.
+    // The largest component for each label keeps that original label.
+    std::vector<int> roots;
+    roots.reserve(largest_component.size());
     for (const auto& entry : largest_component)
+        roots.push_back(entry.second);
+    std::sort(roots.begin(), roots.end(), [&](int a, int b)
     {
-        const int cid = entry.second;
-
+        if (component_sizes[a] != component_sizes[b])
+            return component_sizes[a] > component_sizes[b];
+        return a < b;
+    });
+    for (int cid : roots)
+    {
         assigned_label[cid] = component_labels[cid];
 
         component_queue.push(cid);
     }
 
     // --------------------------------------------
-    // 4. Rozprzestrzenianie etykiet przez BFS
+    // 4. Propagate root labels across the component graph using BFS.
     // --------------------------------------------
 
     while (!component_queue.empty())
@@ -258,7 +268,7 @@ int enforceSLICConnectivity(
         {
             const int next = neighbor.first;
 
-            // Komponent został już przypisany.
+            // This component has already received a label from a BFS root.
             if (assigned_label[next] != -1)
                 continue;
 
@@ -269,7 +279,7 @@ int enforceSLICConnectivity(
     }
 
     // --------------------------------------------
-    // 5. Aktualizacja etykiet pikseli
+    // 5. Update pixel labels for components assigned to another region.
     // --------------------------------------------
 
     int merged_components = 0;
@@ -303,7 +313,7 @@ int enforceSLICConnectivity(
     }
 
     // --------------------------------------------
-    // 6. Liczba końcowych superpikseli
+    // 6. Count distinct labels remaining after the merges.
     // --------------------------------------------
 
     std::unordered_map<int, bool> used_labels;
@@ -342,6 +352,8 @@ SLICResult runSLICCPU(
     float compactness,
     int iterations)
 {
+    // This is the reference path for the OpenCL version. Keep preprocessing,
+    // center ordering, distance, and empty-cluster semantics comparable.
     if (image.empty())
         throw std::runtime_error("SLIC: empty input image.");
 
@@ -359,7 +371,7 @@ SLICResult runSLICCPU(
     auto start = std::chrono::high_resolution_clock::now();
 
     // ------------------------------------------------
-    // 1. Konwersja BGR -> CIELAB
+    // 1. Normalize 8-bit BGR to float [0,1], then use OpenCV's CIELAB.
     // ------------------------------------------------
 
     cv::Mat image_float;
@@ -369,7 +381,8 @@ SLICResult runSLICCPU(
     cv::cvtColor(image_float, lab, cv::COLOR_BGR2Lab);
 
     // ------------------------------------------------
-    // 2. Inicjalizacja siatki centrów
+    // 2. Round a regular nx*ny grid. sx/sy are rectangle half-widths and
+    // S=sqrt(sx*sy) is the spatial scale used by the SLIC distance.
     // ------------------------------------------------
 
     const float initial_step =
@@ -416,7 +429,7 @@ SLICResult runSLICCPU(
     }
 
     // ------------------------------------------------
-    // 3. Bufory etykiet i odległości
+    // 3. Allocate per-pixel labels and best distances.
     // ------------------------------------------------
 
     std::vector<int> labels(pixel_count, -1);
@@ -429,7 +442,7 @@ SLICResult runSLICCPU(
         (compactness / step) * (compactness / step);
 
     // ------------------------------------------------
-    // 4. Iteracje SLIC
+    // 4. Run the requested SLIC iterations.
     // ------------------------------------------------
 
     for (int iteration = 0; iteration < iterations; iteration++)
@@ -445,7 +458,8 @@ SLICResult runSLICCPU(
             std::numeric_limits<float>::max());
 
         // --------------------------------------------
-        // 4a. Przypisanie pikseli do centrów
+        // 4a. Visit every center's clipped rectangle. Rectangles overlap, so
+        // strict-minimum distance selects the label for each visited pixel.
         // --------------------------------------------
 
         for (int c = 0; c < num_centers; c++)
@@ -520,7 +534,7 @@ SLICResult runSLICCPU(
         }
 
         // --------------------------------------------
-        // 4b. Akumulacja danych klastrów
+        // 4b. Serial reference accumulation uses double-precision sums.
         // --------------------------------------------
 
         std::vector<ClusterAccumulator> accumulators(
@@ -555,7 +569,7 @@ SLICResult runSLICCPU(
         }
 
         // --------------------------------------------
-        // 4c. Aktualizacja centrów
+        // 4c. Replace nonempty centers by their means; preserve empty centers.
         // --------------------------------------------
 
         for (int c = 0; c < num_centers; c++)
@@ -586,7 +600,7 @@ SLICResult runSLICCPU(
     }
 
     // ------------------------------------------------
-    // 5. Connectivity enforcement
+    // 5. Enforce connected labels on the CPU.
     // ------------------------------------------------
 
     const auto connectivity_start = std::chrono::high_resolution_clock::now();
@@ -600,7 +614,7 @@ SLICResult runSLICCPU(
     const auto connectivity_stop = std::chrono::high_resolution_clock::now();
 
     // ------------------------------------------------
-    // 6. Wynik i pomiar czasu
+    // 6. Return the label map, final count, and elapsed reference time.
     // ------------------------------------------------
 
     auto stop = std::chrono::high_resolution_clock::now();
@@ -624,13 +638,15 @@ SLICResult runSLICCPU(
 }
 
 // ----------------------------------------------------
-// Wizualizacja granic superpikseli
+// Superpixel boundary visualization.
 // ----------------------------------------------------
 
 cv::Mat drawSLICBoundaries(
     const cv::Mat &image,
     const SLICResult &result)
 {
+    // A pixel is drawn red when any of its four direct neighbors has a
+    // different final label.
     cv::Mat output = image.clone();
 
     const int width = result.width;
