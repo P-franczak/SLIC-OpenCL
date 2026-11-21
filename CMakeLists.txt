@@ -14,6 +14,8 @@ add_executable(SLIC_OpenCL
     src/slic_cpu.cpp
     src/slic_opencl.cpp
     src/opencl_manager.cpp
+    src/slic_gslicr_cpu.cpp
+    src/slic_gslicr_opencl.cpp
 )
 
 target_include_directories(SLIC_OpenCL PRIVATE
