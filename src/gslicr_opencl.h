@@ -1,8 +1,9 @@
 #pragma once
 
-#include "slic_gslicr_cpu.h"
+#include "gslicr_cpu.h"
 #include <string>
 
+// GPU output adds device setup, event timings, and accumulation selection.
 struct GSLICRGPUResult : GSLICRCPUResult
 {
     double initialization_time_ms = 0.0;
@@ -16,6 +17,9 @@ struct GSLICRGPUResult : GSLICRCPUResult
     double clear_time_ms = 0.0;
     double assign_time_ms = 0.0;
     double tiled_accumulate_time_ms = 0.0;
+    double parallel_accumulate_time_ms = 0.0;
+    // Inclusive time from the parallel accumulation event; not additive.
+    double partial_sums_prepare_write_time_ms = 0.0;
     double final_reduce_time_ms = 0.0;
     double update_time_ms = 0.0;
     double kernel_time_ms = 0.0;
@@ -25,12 +29,14 @@ struct GSLICRGPUResult : GSLICRCPUResult
     int iterations = 0;
     int tile_width = 0;
     int tile_height = 0;
+    std::string accumulation_variant = "reference";
     std::vector<float> centers;
     std::vector<GSLICRIterationDiagnostic> iteration_diagnostics;
 };
 
-GSLICRGPUResult runSLICGSLICROpenCL(const cv::Mat& image, int requested_superpixels,
+GSLICRGPUResult runGSLICRGPU(const cv::Mat& image, int requested_superpixels,
                                     float compactness, int iterations,
                                     const std::string& device_selector = "gpu",
                                     bool capture_pre_connectivity = false,
-                                    bool validate_each_iteration = false);
+                                    bool validate_each_iteration = false,
+                                    const std::string& accumulation_variant = "reference");

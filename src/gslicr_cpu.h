@@ -1,9 +1,10 @@
 #pragma once
 
-#include "slic_cpu.h"
+#include "gslicr_common.h"
 #include <cstdint>
 #include <vector>
 
+// Per-iteration count and label-histogram checks collected by --validate.
 struct GSLICRIterationDiagnostic
 {
     int iteration = 0;
@@ -16,7 +17,8 @@ struct GSLICRIterationDiagnostic
     int histogram_mismatches = 0;
 };
 
-struct GSLICRCPUResult : SLICResult
+// CPU output extends shared labels/timings with centers and stage diagnostics.
+struct GSLICRCPUResult : GSLICRResult
 {
     int initialized_centers = 0;
     int superpixels_before_connectivity = 0;
@@ -33,7 +35,7 @@ struct GSLICRCPUResult : SLICResult
     std::vector<GSLICRIterationDiagnostic> iteration_diagnostics;
 };
 
-GSLICRCPUResult runSLICGSLICRCPU(const cv::Mat& image, int requested_superpixels,
+GSLICRCPUResult runGSLICRCPU(const cv::Mat& image, int requested_superpixels,
                                  float compactness, int iterations,
                                  bool capture_pre_connectivity = false,
                                  bool validate_each_iteration = false);

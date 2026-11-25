@@ -1,4 +1,4 @@
-#include "opencl_manager.h"
+#include "gpu_manager.h"
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -32,7 +32,7 @@ namespace
         return s;
     }
 }
-std::vector<OpenCLDeviceInfo> discoverOpenCLGPUs()
+std::vector<GPUDeviceInfo> discoverGPUs()
 {
     // Enumerate every platform without vendor-name assumptions. A CPU-only
     // platform returns CL_DEVICE_NOT_FOUND for this GPU-only device query.
@@ -42,7 +42,7 @@ std::vector<OpenCLDeviceInfo> discoverOpenCLGPUs()
         return {};
     std::vector<cl_platform_id> ps(np);
     clGetPlatformIDs(np, ps.data(), nullptr);
-    std::vector<OpenCLDeviceInfo> out;
+    std::vector<GPUDeviceInfo> out;
     for (auto p : ps)
     {
         cl_uint nd = 0;
@@ -53,7 +53,7 @@ std::vector<OpenCLDeviceInfo> discoverOpenCLGPUs()
         clGetDeviceIDs(p, CL_DEVICE_TYPE_GPU, nd, ds.data(), nullptr);
         for (auto d : ds)
         {
-            OpenCLDeviceInfo i;
+            GPUDeviceInfo i;
             i.platform = p;
             i.device = d;
             i.platform_name = platformString(p, CL_PLATFORM_NAME);
@@ -75,9 +75,10 @@ std::vector<OpenCLDeviceInfo> discoverOpenCLGPUs()
     }
     return out;
 }
-void printOpenCLGPUs()
+// Show the GPU properties used by selection and launch configuration.
+void printGPUs()
 {
-    const auto ds = discoverOpenCLGPUs();
+    const auto ds = discoverGPUs();
     if (ds.empty())
     {
         std::cout << "No OpenCL GPU devices found.\n";
@@ -93,10 +94,11 @@ void printOpenCLGPUs()
                   << " | Local memory: " << d.local_memory << " | Max work-group: " << d.max_work_group << " | Work-item dimensions: " << d.max_work_item_dimensions << "\n";
     }
 }
-OpenCLDeviceInfo selectOpenCLGPU(const std::string &selector)
+// Resolve gpu or gpu:N deterministically; an unavailable explicit index is an error.
+GPUDeviceInfo selectGPU(const std::string &selector)
 {
     // Re-discover device handles per request; there is no hidden fallback.
-    const auto ds = discoverOpenCLGPUs();
+    const auto ds = discoverGPUs();
     if (ds.empty())
         throw std::runtime_error("No OpenCL GPU devices are available.");
     if (selector.empty() || selector == "gpu")
@@ -117,7 +119,8 @@ OpenCLDeviceInfo selectOpenCLGPU(const std::string &selector)
         throw std::runtime_error("Requested GPU index is unavailable: " + selector);
     return ds[static_cast<size_t>(n)];
 }
-std::string readOpenCLKernel(const std::string &path)
+// Read the OpenCL C program from its runtime project-relative path.
+std::string loadKernelSource(const std::string &path)
 {
     std::ifstream f(path, std::ios::binary);
     if (!f)

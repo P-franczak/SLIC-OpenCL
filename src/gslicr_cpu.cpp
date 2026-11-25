@@ -1,5 +1,5 @@
-#include "slic_gslicr_cpu.h"
-#include "slic_gslicr_common.h"
+#include "gslicr_cpu.h"
+#include "gslicr_common.h"
 
 #include <chrono>
 #include <cmath>
@@ -8,20 +8,21 @@
 
 namespace
 {
-struct GSLICRAccumulator
-{
-    double l = 0.0, a = 0.0, b = 0.0, x = 0.0, y = 0.0;
-    int count = 0;
-};
+    struct GSLICRAccumulator
+    {
+        double l = 0.0, a = 0.0, b = 0.0, x = 0.0, y = 0.0;
+        int count = 0;
+    };
 
-double elapsedMilliseconds(std::chrono::steady_clock::time_point start,
-                           std::chrono::steady_clock::time_point stop)
-{
-    return std::chrono::duration<double, std::milli>(stop - start).count();
-}
+    double elapsedMilliseconds(std::chrono::steady_clock::time_point start,
+                               std::chrono::steady_clock::time_point stop)
+    {
+        return std::chrono::duration<double, std::milli>(stop - start).count();
+    }
 }
 
-GSLICRCPUResult runSLICGSLICRCPU(const cv::Mat& image, int requested_superpixels,
+// Reference CPU pipeline: preprocessing, iterative SLIC, then shared connectivity.
+GSLICRCPUResult runGSLICRCPU(GSLICRCPUResult runGSLICRCPU(const cv::Mat &image, int requested_superpixels,
                                  float compactness, int iterations,
                                  bool capture_pre_connectivity,
                                  bool validate_each_iteration)
@@ -35,13 +36,15 @@ GSLICRCPUResult runSLICGSLICRCPU(const cv::Mat& image, int requested_superpixels
     if (pixel_count > size_t(std::numeric_limits<int>::max()))
         throw std::runtime_error("gslicr: image exceeds 32-bit pixel indexing.");
 
-    const auto lab_start = std::chrono::steady_clock::now();
+    // Convert normalized BGR input to Lab once before the iterations.
+    const auto lab_start = std::chrono::steady_clock::now();    const auto lab_start = std::chrono::steady_clock::now();
     cv::Mat image_float, lab;
     image.convertTo(image_float, CV_32FC3, 1.0 / 255.0);
     cv::cvtColor(image_float, lab, cv::COLOR_BGR2Lab);
     const auto lab_stop = std::chrono::steady_clock::now();
 
-    const auto grid_start = std::chrono::steady_clock::now();
+    // Build stable row-major center IDs and initialize their Lab/XY records.
+    const auto grid_start = std::chrono::steady_clock::now();    const auto grid_start = std::chrono::steady_clock::now();
     const GSLICRGrid grid = makeGSLICRGrid(width, height, requested_superpixels);
     std::vector<float> centers = initializeGSLICRCenters(lab, grid);
     const auto grid_stop = std::chrono::steady_clock::now();
@@ -51,7 +54,8 @@ GSLICRCPUResult runSLICGSLICRCPU(const cv::Mat& image, int requested_superpixels
     const float spatial_weight = (compactness / grid.nominal_step) *
                                  (compactness / grid.nominal_step);
 
-    for (int iteration = 0; iteration < iterations; ++iteration)
+    // Each iteration assigns every pixel, accumulates one record per center, then updates means.
+    for (int iteration = 0; iteration < iterations; ++iteration)    for (int iteration = 0; iteration < iterations; ++iteration)
     {
         const auto assignment_start = std::chrono::steady_clock::now();
         std::fill(labels.begin(), labels.end(), -1);
@@ -60,12 +64,12 @@ GSLICRCPUResult runSLICGSLICRCPU(const cv::Mat& image, int requested_superpixels
         // row-major grid IDs and each pixel's base cell remain stable.
         for (int y = 0; y < height; ++y)
         {
-            const cv::Vec3f* row = lab.ptr<cv::Vec3f>(y);
+            const cv::Vec3f *row = lab.ptr<cv::Vec3f>(y);
             const int cell_y = gslicrGridCell(y, height, grid.rows);
             for (int x = 0; x < width; ++x)
             {
                 const int cell_x = gslicrGridCell(x, width, grid.columns);
-                const cv::Vec3f& pixel = row[x];
+                const cv::Vec3f &pixel = row[x];
                 const size_t pixel_index = size_t(y) * width + x;
                 float best = std::numeric_limits<float>::max();
                 int best_center = -1;
@@ -98,29 +102,35 @@ GSLICRCPUResult runSLICGSLICRCPU(const cv::Mat& image, int requested_superpixels
 
         const auto assignment_stop = std::chrono::steady_clock::now();
         result.assignment_time_ms += elapsedMilliseconds(assignment_start, assignment_stop);
-        const auto accumulation_start = std::chrono::steady_clock::now();
+        // Reset accumulators and make one row-major pass over assigned pixels.
+        const auto accumulation_start = std::chrono::steady_clock::now();        const auto accumulation_start = std::chrono::steady_clock::now();
         std::fill(accumulators.begin(), accumulators.end(), GSLICRAccumulator{});
         // A single row-major pass gives a simple CPU reference for the GPU
         // tiled reduction. Double sums reduce CPU accumulation error; centers
         // are stored back as floats, as they are on the GPU.
         for (int y = 0; y < height; ++y)
         {
-            const cv::Vec3f* row = lab.ptr<cv::Vec3f>(y);
+            const cv::Vec3f *row = lab.ptr<cv::Vec3f>(y);
             for (int x = 0; x < width; ++x)
             {
                 const int center_id = labels[size_t(y) * width + x];
                 if (center_id < 0 || center_id >= grid.center_count)
                     throw std::runtime_error("gslicr CPU produced an invalid or unassigned pixel.");
-                GSLICRAccumulator& acc = accumulators[center_id];
-                const cv::Vec3f& pixel = row[x];
-                acc.l += pixel[0]; acc.a += pixel[1]; acc.b += pixel[2];
-                acc.x += x; acc.y += y; ++acc.count;
+                GSLICRAccumulator &acc = accumulators[center_id];
+                const cv::Vec3f &pixel = row[x];
+                acc.l += pixel[0];
+                acc.a += pixel[1];
+                acc.b += pixel[2];
+                acc.x += x;
+                acc.y += y;
+                ++acc.count;
             }
         }
 
         const auto accumulation_stop = std::chrono::steady_clock::now();
         result.accumulation_time_ms += elapsedMilliseconds(accumulation_start, accumulation_stop);
-        if (validate_each_iteration)
+        // Optional histogram comparison checks accumulated counts against labels.
+        if (validate_each_iteration)        if (validate_each_iteration)
         {
             GSLICRIterationDiagnostic diagnostic;
             diagnostic.iteration = iteration + 1;
@@ -128,8 +138,16 @@ GSLICRCPUResult runSLICGSLICRCPU(const cv::Mat& image, int requested_superpixels
             std::vector<int> histogram(grid.center_count, 0);
             for (int label : labels)
             {
-                if (label == -1) { ++diagnostic.unassigned_pixels; continue; }
-                if (label < 0 || label >= grid.center_count) { ++diagnostic.invalid_ids; continue; }
+                if (label == -1)
+                {
+                    ++diagnostic.unassigned_pixels;
+                    continue;
+                }
+                if (label < 0 || label >= grid.center_count)
+                {
+                    ++diagnostic.invalid_ids;
+                    continue;
+                }
                 ++histogram[label];
             }
             int count_mismatches = 0;
@@ -137,8 +155,10 @@ GSLICRCPUResult runSLICGSLICRCPU(const cv::Mat& image, int requested_superpixels
             {
                 const int cluster_count = accumulators[c].count;
                 diagnostic.counter_sum += cluster_count;
-                if (cluster_count == 0) ++diagnostic.empty_clusters;
-                if (cluster_count != histogram[c]) ++count_mismatches;
+                if (cluster_count == 0)
+                    ++diagnostic.empty_clusters;
+                if (cluster_count != histogram[c])
+                    ++count_mismatches;
             }
             diagnostic.counter_difference = diagnostic.counter_sum - diagnostic.pixel_count;
             diagnostic.histogram_mismatches = count_mismatches;
@@ -148,7 +168,7 @@ GSLICRCPUResult runSLICGSLICRCPU(const cv::Mat& image, int requested_superpixels
         const auto update_start = std::chrono::steady_clock::now();
         for (int c = 0; c < grid.center_count; ++c)
         {
-            const GSLICRAccumulator& acc = accumulators[c];
+            const GSLICRAccumulator &acc = accumulators[c];
             if (acc.count == 0)
                 continue; // Preserve the previous center for an empty cluster.
             const double inv_count = 1.0 / acc.count;
@@ -163,7 +183,8 @@ GSLICRCPUResult runSLICGSLICRCPU(const cv::Mat& image, int requested_superpixels
         result.center_update_time_ms += elapsedMilliseconds(update_start, update_stop);
     }
 
-    result.width = width; result.height = height;
+    result.width = width;
+    result.height = height;
     result.initialized_centers = grid.center_count;
     result.lab_preprocessing_time_ms = elapsedMilliseconds(lab_start, lab_stop);
     result.grid_initialization_time_ms = elapsedMilliseconds(grid_start, grid_stop);
@@ -177,14 +198,17 @@ GSLICRCPUResult runSLICGSLICRCPU(const cv::Mat& image, int requested_superpixels
         else
             used[label] = true;
     }
-    for (bool present : used) if (present) ++result.superpixels_before_connectivity;
+    for (bool present : used)
+        if (present)
+            ++result.superpixels_before_connectivity;
     result.empty_clusters = grid.center_count - result.superpixels_before_connectivity;
     if (capture_pre_connectivity)
         result.labels_before_connectivity = result.labels;
 
-    const auto connectivity_start = std::chrono::steady_clock::now();
+    // Connectivity is shared with the GPU result path and timed separately.
+    const auto connectivity_start = std::chrono::steady_clock::now();    const auto connectivity_start = std::chrono::steady_clock::now();
     int reassigned = 0;
-    result.num_superpixels = enforceSLICConnectivity(result.labels, width, height, &reassigned);
+    result.num_superpixels = enforceGSLICRConnectivity(result.labels, width, height, &reassigned);
     const auto connectivity_stop = std::chrono::steady_clock::now();
     result.reassigned_pixels = reassigned;
     result.connectivity_time_ms = elapsedMilliseconds(connectivity_start, connectivity_stop);
