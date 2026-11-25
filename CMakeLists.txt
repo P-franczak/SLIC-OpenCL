@@ -1,4 +1,3 @@
-
 cmake_minimum_required(VERSION 3.20)
 
 project(SLIC_OpenCL LANGUAGES CXX)
@@ -11,11 +10,10 @@ find_package(OpenCV REQUIRED)
 
 add_executable(SLIC_OpenCL
     src/main.cpp
-    src/slic_cpu.cpp
-    src/slic_opencl.cpp
-    src/opencl_manager.cpp
-    src/slic_gslicr_cpu.cpp
-    src/slic_gslicr_opencl.cpp
+    src/gslicr_common.cpp
+    src/gslicr_cpu.cpp
+    src/gslicr_opencl.cpp
+    src/gpu_manager.cpp
 )
 
 target_include_directories(SLIC_OpenCL PRIVATE
