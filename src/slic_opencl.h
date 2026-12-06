@@ -19,4 +19,5 @@ struct SLICGPUResult : SLICResult
 
 SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested_superpixels,
                             float compactness, int iterations,
-                            const std::string &device_selector = "gpu");
+                            const std::string &device_selector = "gpu",
+                            bool capture_iterations = false);

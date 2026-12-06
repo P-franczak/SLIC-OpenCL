@@ -350,7 +350,8 @@ SLICResult runSLICCPU(
     const cv::Mat &image,
     int requested_superpixels,
     float compactness,
-    int iterations)
+    int iterations,
+    bool capture_iterations)
 {
     // This is the reference path for the OpenCL version. Keep preprocessing,
     // center ordering, distance, and empty-cluster semantics comparable.
@@ -444,6 +445,8 @@ SLICResult runSLICCPU(
     // ------------------------------------------------
     // 4. Run the requested SLIC iterations.
     // ------------------------------------------------
+
+    std::vector<cv::Mat> iteration_labels;
 
     for (int iteration = 0; iteration < iterations; iteration++)
     {
@@ -597,6 +600,30 @@ SLICResult runSLICCPU(
             centers[c].y =
                 static_cast<float>(acc.y * inv_count);
         }
+
+        // Save the label map after this iteration for GUI preview.
+        // Nearest-neighbor resizing preserves integer label IDs.
+        if (capture_iterations)
+        {
+            cv::Mat label_map(height, width, CV_32S, labels.data());
+            const int max_preview_width = 1600;
+            const double scale = std::min(
+                1.0,
+                static_cast<double>(max_preview_width) / width
+            );
+
+            cv::Mat preview_labels;
+            cv::resize(
+                label_map,
+                preview_labels,
+                cv::Size(),
+                scale,
+                scale,
+                cv::INTER_NEAREST
+            );
+
+            iteration_labels.push_back(preview_labels.clone());
+        }
     }
 
     // ------------------------------------------------
@@ -613,6 +640,9 @@ SLICResult runSLICCPU(
     );
     const auto connectivity_stop = std::chrono::high_resolution_clock::now();
 
+    // Iteration snapshots intentionally remain unchanged here.
+    // The connectivity-corrected result is presented separately as Final.
+
     // ------------------------------------------------
     // 6. Return the label map, final count, and elapsed reference time.
     // ------------------------------------------------
@@ -622,6 +652,7 @@ SLICResult runSLICCPU(
     SLICResult result;
 
     result.labels = std::move(labels);
+    result.iteration_labels = std::move(iteration_labels);
     result.width = width;
     result.height = height;
     result.num_superpixels = final_superpixels;

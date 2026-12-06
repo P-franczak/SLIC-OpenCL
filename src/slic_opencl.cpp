@@ -54,7 +54,9 @@ namespace
   using Clock = std::chrono::steady_clock;
   double ms(Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); }
 }
-SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested, float compactness, int iterations, const std::string &selector)
+SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested, float compactness,
+                            int iterations, const std::string &selector,
+                            bool capture_iterations)
 {
   // CPU-side preparation deliberately mirrors runSLICCPU: OpenCV supplies the
   // exact same normalized float CIELAB samples and regular center grid.
@@ -169,6 +171,10 @@ SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested, float compactne
   cl_mem current = o.centers[0], next = o.centers[1];
   EventOwner event_owner;
   event_owner.events.reserve(size_t(iterations) * 4);
+  SLICGPUResult r;
+  std::vector<int> snapshot_labels;
+  if (capture_iterations)
+    snapshot_labels.resize(np);
   for (int it = 0; it < iterations; ++it)
   {
     // All four launches are enqueued without clFinish between them. In-order
@@ -217,6 +223,20 @@ SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested, float compactne
     ev = nullptr;
     CL_CHECK(clEnqueueNDRangeKernel(o.q, o.update, 1, nullptr, &global_centers, nullptr, 0, nullptr, &ev));
     event_owner.add(ev, EventOwner::Kernel::Update);
+
+    // Optional GUI snapshots. The blocking read waits for this iteration's
+    // queued kernels, but does not alter the labels or center buffers.
+    if (capture_iterations)
+    {
+      CL_CHECK(clEnqueueReadBuffer(o.q, o.labels, CL_TRUE, 0, label_bytes,
+                                   snapshot_labels.data(), 0, nullptr, nullptr));
+      cv::Mat full_labels(h, w, CV_32S, snapshot_labels.data());
+      const double scale = std::min(1.0, 1600.0 / static_cast<double>(w));
+      cv::Mat preview_labels;
+      cv::resize(full_labels, preview_labels, cv::Size(), scale, scale,
+                 cv::INTER_NEAREST);
+      r.iteration_labels.push_back(preview_labels.clone());
+    }
     std::swap(current, next);
   }
   CL_CHECK(clFinish(o.q));
@@ -234,7 +254,6 @@ SLICGPUResult runSLICOpenCL(const cv::Mat &image, int requested, float compactne
   }
   event_owner.releaseAll();
   auto kstop = Clock::now();
-  SLICGPUResult r;
   r.width = w;
   r.height = h;
   r.labels.resize(np);

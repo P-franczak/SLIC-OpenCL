@@ -36,4 +36,5 @@ struct GSLICRCPUResult : SLICResult
 GSLICRCPUResult runSLICGSLICRCPU(const cv::Mat& image, int requested_superpixels,
                                  float compactness, int iterations,
                                  bool capture_pre_connectivity = false,
-                                 bool validate_each_iteration = false);
+                                 bool validate_each_iteration = false,
+                                 bool capture_iterations = false);

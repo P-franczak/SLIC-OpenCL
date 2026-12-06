@@ -1,0 +1,13 @@
+{
+  "builtin-baseline": "fc480a994707ac103861b3628c9fcd26b1cf8c81",
+  "dependencies": [
+    "opencv",
+    {
+      "name": "qtbase",
+      "default-features": false,
+      "features": [
+        "widgets"
+      ]
+    }
+  ]
+}

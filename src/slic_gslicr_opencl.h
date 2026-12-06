@@ -33,4 +33,5 @@ GSLICRGPUResult runSLICGSLICROpenCL(const cv::Mat& image, int requested_superpix
                                     float compactness, int iterations,
                                     const std::string& device_selector = "gpu",
                                     bool capture_pre_connectivity = false,
-                                    bool validate_each_iteration = false);
+                                    bool validate_each_iteration = false,
+                                    bool capture_iterations = false);

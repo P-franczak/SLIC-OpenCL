@@ -9,6 +9,7 @@
 struct SLICResult
 {
     std::vector<int> labels;
+    std::vector<cv::Mat> iteration_labels;
 
     int width = 0;
     int height = 0;
@@ -30,7 +31,8 @@ SLICResult runSLICCPU(
     const cv::Mat &image,
     int requested_superpixels,
     float compactness,
-    int iterations);
+    int iterations,
+    bool capture_iterations = false);
 
 // Shared visualization routine for CPU and GPU label maps.
 cv::Mat drawSLICBoundaries(

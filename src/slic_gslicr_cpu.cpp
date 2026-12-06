@@ -24,7 +24,8 @@ double elapsedMilliseconds(std::chrono::steady_clock::time_point start,
 GSLICRCPUResult runSLICGSLICRCPU(const cv::Mat& image, int requested_superpixels,
                                  float compactness, int iterations,
                                  bool capture_pre_connectivity,
-                                 bool validate_each_iteration)
+                                 bool validate_each_iteration,
+                                 bool capture_iterations)
 {
     if (image.empty() || compactness <= 0.0f || iterations <= 0)
         throw std::runtime_error("gslicr: invalid image or SLIC parameters.");
@@ -98,6 +99,17 @@ GSLICRCPUResult runSLICGSLICRCPU(const cv::Mat& image, int requested_superpixels
 
         const auto assignment_stop = std::chrono::steady_clock::now();
         result.assignment_time_ms += elapsedMilliseconds(assignment_start, assignment_stop);
+
+        // Save the label map produced by this iteration for GUI playback.
+        if (capture_iterations)
+        {
+            cv::Mat full_labels(height, width, CV_32S, labels.data());
+            const double scale = std::min(1.0, 1600.0 / static_cast<double>(width));
+            cv::Mat preview_labels;
+            cv::resize(full_labels, preview_labels, cv::Size(), scale, scale,
+                       cv::INTER_NEAREST);
+            result.iteration_labels.push_back(preview_labels.clone());
+        }
         const auto accumulation_start = std::chrono::steady_clock::now();
         std::fill(accumulators.begin(), accumulators.end(), GSLICRAccumulator{});
         // A single row-major pass gives a simple CPU reference for the GPU

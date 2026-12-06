@@ -105,7 +105,8 @@ GSLICRGPUResult runSLICGSLICROpenCL(const cv::Mat& image, int requested_superpix
                                     float compactness, int iterations,
                                     const std::string& device_selector,
                                     bool capture_pre_connectivity,
-                                    bool validate_each_iteration)
+                                    bool validate_each_iteration,
+                                    bool capture_iterations)
 {
     if (image.empty() || compactness <= 0.0f || iterations <= 0)
         throw std::runtime_error("gslicr GPU: invalid image or SLIC parameters.");
@@ -253,6 +254,9 @@ GSLICRGPUResult runSLICGSLICROpenCL(const cv::Mat& image, int requested_superpix
     std::vector<GSLICRIterationDiagnostic> iteration_diagnostics;
     if (validate_each_iteration) iteration_diagnostics.reserve(iterations);
     double validation_read_time_ms = 0.0;
+    double snapshot_read_time_ms = 0.0;
+    std::vector<cv::Mat> iteration_snapshots;
+    if (capture_iterations) iteration_snapshots.reserve(iterations);
 
     for (int iteration = 0; iteration < iterations; ++iteration)
     {
@@ -352,6 +356,24 @@ GSLICRGPUResult runSLICGSLICROpenCL(const cv::Mat& image, int requested_superpix
             validation_read_time_ms += milliseconds(diagnostic_read_start, Clock::now());
         }
 
+        // Capture the pixel-to-center assignments produced by this iteration.
+        // The queue is in-order, so this blocking read waits for assignment and
+        // accumulation/reduction work already enqueued above.
+        if (capture_iterations)
+        {
+            const auto snapshot_start = Clock::now();
+            std::vector<int> snapshot_labels(pixel_count);
+            GSCL_CHECK(clEnqueueReadBuffer(cl.queue, cl.labels, CL_TRUE, 0, label_bytes,
+                                           snapshot_labels.data(), 0, nullptr, nullptr));
+            cv::Mat full_labels(height, width, CV_32S, snapshot_labels.data());
+            const double scale = std::min(1.0, 1600.0 / static_cast<double>(width));
+            cv::Mat preview_labels;
+            cv::resize(full_labels, preview_labels, cv::Size(), scale, scale,
+                       cv::INTER_NEAREST);
+            iteration_snapshots.push_back(preview_labels.clone());
+            snapshot_read_time_ms += milliseconds(snapshot_start, Clock::now());
+        }
+
         setArg(cl.update, 0, sizeof(cl_mem), &cl.sums);
         setArg(cl.update, 1, sizeof(cl_mem), &cl.counts);
         setArg(cl.update, 2, sizeof(cl_mem), &current);
@@ -382,6 +404,7 @@ GSLICRGPUResult runSLICGSLICROpenCL(const cv::Mat& image, int requested_superpix
     result.initialized_centers = grid.center_count;
     result.iterations = iterations;
     result.iteration_diagnostics = std::move(iteration_diagnostics);
+    result.iteration_labels = std::move(iteration_snapshots);
     result.tile_width = tile.width; result.tile_height = tile.height;
     result.labels.resize(pixel_count);
     result.centers.resize(center_values);
@@ -419,7 +442,8 @@ GSLICRGPUResult runSLICGSLICROpenCL(const cv::Mat& image, int requested_superpix
     result.kernel_configuration_time_ms = kernel_configuration_time_ms;
     result.device_setup_time_ms = milliseconds(discovery_start, initialization_stop);
     result.upload_time_ms = milliseconds(upload_start, upload_stop);
-    result.download_time_ms = validation_read_time_ms + milliseconds(download_start, download_stop);
+    result.download_time_ms = validation_read_time_ms + snapshot_read_time_ms +
+                              milliseconds(download_start, download_stop);
 
     std::vector<bool> used(grid.center_count, false);
     for (int label : result.labels)
